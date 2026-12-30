@@ -6,15 +6,15 @@
 # fullscreen direct-to-display path keep working — unlike a plain executable swap that
 # changes the signing identity.
 #
-# The injected dylib is published to a stable path (~/.framelimiter/frame_limiter.dylib)
+# The injected dylib is published to a stable path under ~/.framelimiter
 # and that path is baked into the wrapper, so moving, rebuilding, or deleting this repo
 # does not silently orphan an already-installed game.
 #
-#   scripts/install-lsenv.sh install   "/path/Game.app" [FPS]   # install / refresh (safe to re-run)
+#   scripts/install-lsenv.sh install   "/path/Game.app" [FPS] [--backend metal|opengl]
 #   scripts/install-lsenv.sh uninstall "/path/Game.app"         # revert this bundle to original
 #   scripts/install-lsenv.sh status    "/path/Game.app"         # show install state
 #   scripts/install-lsenv.sh cli                                # symlink flctl into ~/.local/bin
-#   scripts/install-lsenv.sh clean                              # remove the shared dylib + control files
+#   scripts/install-lsenv.sh clean                              # remove the shared dylibs + control files
 #
 # Re-run 'install' after a game update. It detects (via a marker string) whether the
 # on-disk binary is our wrapper or a fresh game binary and never clobbers the real one;
@@ -32,17 +32,20 @@ MODE="${1:-}"
 SELF="$(cd "$(dirname "$0")" && pwd)"
 FLCTL="$SELF/flctl"
 if [ -f "$SELF/fl_wrapper" ]; then
-  WRAPPER_BIN="$SELF/fl_wrapper";          DYLIB="$SELF/frame_limiter.dylib"
+  BIN_DIR="$SELF"
 else
-  WRAPPER_BIN="$SELF/../build/fl_wrapper"; DYLIB="$SELF/../build/frame_limiter.dylib"
+  BIN_DIR="$SELF/../build"
 fi
 STABLE_HOME="$HOME/.framelimiter"
-STABLE_DYLIB="$STABLE_HOME/frame_limiter.dylib"
 STATE="$STABLE_HOME/backups"
 CTRL="$HOME/.framelimiter.fps"
 PB=/usr/libexec/PlistBuddy
 LSREG=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
-MARKER="FRAMELIMITER_WRAPPER_v1"
+
+usage() {
+  echo "usage: $0 install \"/path/Game.app\" [fps] [--backend metal|opengl] | uninstall|status \"/path/Game.app\" | cli | clean" >&2
+  exit 2
+}
 
 # Detect ANY FrameLimiter wrapper — current builds AND older pre-marker ones. Every
 # wrapper references the ~/.framelimiter control files, so this lowercase token is a
@@ -50,6 +53,7 @@ MARKER="FRAMELIMITER_WRAPPER_v1"
 # explicit MARKER here was a destructive bug: an older markerless wrapper was misread as
 # a real game binary, and its .real (the actual game) got moved/deleted.
 is_wrapper() { grep -aiq 'framelimiter' "$1" 2>/dev/null; }
+is_opengl_wrapper() { grep -aFq 'frame_limiter_opengl.dylib' "$1" 2>/dev/null; }
 
 # dyld purges every DYLD_* variable at exec for a binary signed with the hardened runtime
 # (CS_RUNTIME) unless it carries com.apple.security.cs.allow-dyld-environment-variables,
@@ -126,24 +130,55 @@ case "$MODE" in
           "$HOME/.framelimiter.hud" "$HOME/.framelimiter.bgfps" \
           "$HOME/.framelimiter.status" "$HOME/.framelimiter.log"
     rm -f "$HOME"/.framelimiter.status.tmp.* 2>/dev/null || true
-    rm -f "$STABLE_DYLIB"
+    rm -f "$STABLE_HOME/frame_limiter.dylib" "$STABLE_HOME/frame_limiter_opengl.dylib"
     rm -f "$HOME/.local/bin/flctl" 2>/dev/null || true
-    echo "removed the shared dylib, control files, and the flctl symlink"
+    echo "removed the shared dylibs, control files, and the flctl symlink"
     echo "note: 'uninstall' any still-wrapped game bundles first"
     exit 0
     ;;
 esac
 
 # ---- modes that operate on an app bundle ----
-APP="${2:-}"; FPS="${3:-80}"
-[ -n "$MODE" ] && [ -n "$APP" ] || {
-  echo "usage: $0 install|uninstall|status \"/path/Game.app\" [fps] | cli | clean"; exit 2; }
+APP="${2:-}"
+[ -n "$MODE" ] && [ -n "$APP" ] || usage
 [ -d "$APP" ] || { echo "no such app bundle: $APP"; exit 1; }
 
 PLIST="$APP/Contents/Info.plist"
 EXE_NAME=$("$PB" -c "Print :CFBundleExecutable" "$PLIST")
 EXE_PATH="$APP/Contents/MacOS/$EXE_NAME"
 REAL_PATH="${EXE_PATH}.real"
+
+BACKEND=metal
+SUFFIX=""
+if is_wrapper "$EXE_PATH" && is_opengl_wrapper "$EXE_PATH"; then
+  BACKEND=opengl
+fi
+if [ "$MODE" = install ]; then
+  shift 2
+  FPS=80
+  if [ "$#" -gt 0 ] && [[ "$1" != --* ]]; then
+    [[ "$1" =~ ^[0-9]+$ ]] || usage
+    FPS="$1"
+    shift
+  fi
+  case "$#" in
+    0) ;;
+    1) [[ "$1" == --backend=* ]] || usage
+       BACKEND="${1#--backend=}" ;;
+    2) [ "$1" = --backend ] || usage
+       BACKEND="$2" ;;
+    *) usage ;;
+  esac
+fi
+case "$BACKEND" in
+  metal) ;;
+  opengl) SUFFIX=_opengl ;;
+  *) usage ;;
+esac
+WRAPPER_BIN="$BIN_DIR/fl_wrapper$SUFFIX"
+DYLIB_NAME="frame_limiter$SUFFIX.dylib"
+DYLIB="$BIN_DIR/$DYLIB_NAME"
+STABLE_DYLIB="$STABLE_HOME/$DYLIB_NAME"
 
 resign() {
   # Preserve the game's entitlements (disable-library-validation, get-task-allow) and
@@ -201,7 +236,7 @@ case "$MODE" in
       echo "Steam or Battle.net restores the developer's signature."
       echo "Do not do this for a multiplayer game with anti-cheat unless you accept the risk."
       echo
-      echo "To proceed:  FRAMELIMITER_RESIGN=1 $0 install \"$APP\" $FPS"
+      echo "To proceed:  FRAMELIMITER_RESIGN=1 $0 install \"$APP\" $FPS --backend $BACKEND"
       echo "Nothing was changed."
       exit 3
     fi
@@ -228,8 +263,8 @@ case "$MODE" in
 
     mkdir -p "$STABLE_HOME" "$STATE"
 
-    # Publish the dylib to a stable, repo-independent location (shared by every installed
-    # game; refreshed on each install).
+    # Publish the selected backend to a stable, repo-independent location shared by
+    # games using that backend.
     cp -f "$DYLIB" "$STABLE_DYLIB"
     codesign --force --sign - "$STABLE_DYLIB"
 
@@ -321,7 +356,7 @@ case "$MODE" in
     [ -f "$CTRL" ] || echo "$FPS" > "$CTRL"
 
     trap - EXIT
-    echo "installed: wrapper compiled (target ${FPS} fps, dylib ${STABLE_DYLIB}). Launch normally from Steam."
+    echo "installed: wrapper compiled (backend $BACKEND, target ${FPS} fps, dylib ${STABLE_DYLIB}). Launch normally from Steam."
     ;;
 
   uninstall)
@@ -343,12 +378,13 @@ case "$MODE" in
     fi
     resign
     "$LSREG" -f "$APP" 2>/dev/null || true
-    echo "note: control files and the shared dylib remain; run '$0 clean' to remove them"
+    echo "note: control files and the shared dylibs remain; run '$0 clean' to remove them"
     ;;
 
   status)
     if is_wrapper "$EXE_PATH"; then
       echo "installed (wrapper present)"
+      echo "  backend: $BACKEND"
       [ -f "$REAL_PATH" ] && echo "  original: $REAL_PATH" \
                           || echo "  WARNING: $REAL_PATH missing (corrupt install)"
       [ -f "$STABLE_DYLIB" ] && echo "  dylib: $STABLE_DYLIB" \

@@ -1,26 +1,32 @@
-// frame_limiter — a DYLD-injected frame-rate limiter for native Metal games on macOS.
+// frame_limiter — a DYLD-injected frame-rate limiter for native games on macOS.
 //
 // It swizzles -[CAMetalLayer nextDrawable] and paces the render loop with
 // mach_wait_until, capping the frame rate to a configurable, live-tunable target.
 // Because pacing nextDrawable applies back-pressure (the in-flight drawable pool
 // drains and the render thread stalls), it cuts real GPU work rather than merely
-// delaying display.
+// delaying display. The OpenGL build uses the same pacer and config at buffer swaps.
 //
 // When the target is above the display refresh, vsync is forced off so the engine
 // can actually produce >refresh frames (this causes tearing on a fixed panel — the
 // accepted price of the lower input latency). At or below refresh the layer's
 // original vsync setting is restored.
 //
-// Configuration is entirely via environment variables and a control file; with no
-// FRAME_LIMIT_FPS set, the library installs nothing and is a clean no-op.
+// Configuration is entirely via environment variables and a control file. With no
+// FRAME_LIMIT_FPS set, the limiter does no work.
 //
 // Compiled without ARC: the hook neither retains nor releases anything; it forwards
 // the drawable the original implementation already autoreleased.
 
 #import <Foundation/Foundation.h>
-#import <QuartzCore/QuartzCore.h>
 #import <AppKit/AppKit.h>
+#ifdef FL_OPENGL
+#include "frame_limiter_opengl.h"
+#define FL_SHARED
+#else
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#define FL_SHARED static
+#endif
 #import <mach/mach_time.h>
 #import <os/log.h>
 
@@ -55,13 +61,15 @@ static int         g_nap_suppression = 0; // 1 if we hold an App Nap assertion i
 static int         g_refresh_auto    = 0;  // 1 = track the display refresh (FRAME_LIMIT_REFRESH unset)
 
 static mach_timebase_info_data_t g_tb;
+#ifndef FL_OPENGL
 static IMP g_orig_next_drawable = NULL;
+#endif
 static id  g_activity = nil;   // App Nap assertion so paced sleeps aren't throttled
 
 static char g_log_file_path[1024] = {0};
 static char g_status_path[1024]   = {0};   // heartbeat file; read by flctl / the menu-bar app
 
-static void log_line(const char *fmt, ...) {
+FL_SHARED void log_line(const char *fmt, ...) {
     char buf[512];
     va_list ap; va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
@@ -82,7 +90,7 @@ static void log_line(const char *fmt, ...) {
 static inline uint64_t ns_to_mach(uint64_t ns) {
     return ns * (uint64_t)g_tb.denom / (uint64_t)g_tb.numer;
 }
-static inline uint64_t mach_to_ns(uint64_t m) {
+FL_SHARED uint64_t mach_to_ns(uint64_t m) {
     return m * (uint64_t)g_tb.numer / (uint64_t)g_tb.denom;
 }
 
@@ -90,7 +98,7 @@ static inline uint64_t mach_to_ns(uint64_t m) {
 static pthread_mutex_t g_pace_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_next_deadline = 0;  // mach units
 
-static void pace(int fps) {
+FL_SHARED void pace(int fps) {
     if (fps <= 0) return;   // defend the division below regardless of the call site
     uint64_t period = ns_to_mach(1000000000ull / (uint64_t)fps);
     uint64_t now = mach_absolute_time();
@@ -119,7 +127,7 @@ static void pace(int fps) {
 // A reader treats the file as "live" when its ts is within a few seconds of now;
 // a stale or absent file means no game is currently injected/capping. This is the
 // single source of truth behind `flctl status` and the menu-bar app's live display.
-static void write_status_file(double measured_fps) {
+FL_SHARED void write_status_file(double measured_fps) {
     if (g_status_path[0] == '\0') return;
     char tmp[1100];
     snprintf(tmp, sizeof tmp, "%s.tmp.%d", g_status_path, (int)getpid());
@@ -138,6 +146,17 @@ static void write_status_file(double measured_fps) {
     rename(tmp, g_status_path);   // atomic replace; partial readers never see a torn file
 }
 
+#ifdef FL_OPENGL
+int fl_effective_target(void) {
+    int fg = atomic_load_explicit(&g_target_fps, memory_order_relaxed);
+    return (g_bg_fps > 0 && atomic_load_explicit(&g_background, memory_order_relaxed))
+           ? g_bg_fps : fg;
+}
+
+int fl_refresh(void) {
+    return atomic_load_explicit(&g_refresh, memory_order_relaxed);
+}
+#else
 // ---- Census & primary-layer selection ----
 #define MAX_CENSUS_ENTRIES 32
 struct CensusEntry {
@@ -393,6 +412,7 @@ static id hooked_next_drawable(id self, SEL _cmd) {
 
     return ((id (*)(id, SEL))g_orig_next_drawable)(self, _cmd);
 }
+#endif
 
 // SIGUSR1 = step down, SIGUSR2 = step up. async-signal-safe: just an atomic store.
 static void on_sigusr(int sig) {
@@ -558,7 +578,7 @@ static void framelimiter_init(void) {
 
     // Identify the main game process. The wrapper sets FRAME_LIMIT_OWNER_PID to the
     // game's pid before execv (the pid survives execv); children the game spawns get
-    // fresh pids. Non-main processes STILL install the swizzle below — so capping is
+    // fresh pids. Non-main processes STILL install the render hook — so capping is
     // never lost even if a target renders in a child — but skip the real per-process
     // costs: the App Nap assertion, the watcher thread, and the observers. Unset owner
     // (the standalone DYLD path) is treated as main, preserving the old behaviour.
@@ -602,6 +622,9 @@ static void framelimiter_init(void) {
     }
     atomic_store(&g_target_fps, target);
 
+#ifdef FL_OPENGL
+    fl_install_opengl(g_log, g_qos, g_vsync);
+#else
     Class cls = objc_getClass("CAMetalLayer");
     if (!cls) { log_line("CAMetalLayer class not found — disabled"); return; }
     SEL sel = sel_registerName("nextDrawable");
@@ -609,6 +632,7 @@ static void framelimiter_init(void) {
     if (!m) { log_line("-[CAMetalLayer nextDrawable] not found — disabled"); return; }
     g_orig_next_drawable = method_getImplementation(m);
     method_setImplementation(m, (IMP)hooked_next_drawable);
+#endif
 
     // Keep the host out of App Nap and prevent timer coalescing so mach_wait_until
     // isn't throttled. LatencyCritical ensures high-precision timing for pacing.
@@ -630,7 +654,7 @@ static void framelimiter_init(void) {
     }
 
     // Live reload and the AppKit observers are main-process-only: a non-main process
-    // still paces (swizzle above) but at the launch target, without a watcher/observers.
+    // still paces but at the launch target, without a watcher/observers.
     if (is_main) {
         pthread_t th;
         int rc = pthread_create(&th, NULL, watcher_main, NULL);

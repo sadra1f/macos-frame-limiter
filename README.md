@@ -1,17 +1,17 @@
 # FrameLimiter
 
-A frame rate limiter for native macOS Metal games on Apple Silicon, including Intel-only games running through Rosetta. It injects as a dynamic library (`DYLD_INSERT_LIBRARIES`) to cap a game's frame rate to a configurable, live-tunable target, independent of VSync.
+A frame rate limiter for native macOS Metal and OpenGL games on Apple Silicon, including Intel-only games running through Rosetta. It injects as a dynamic library (`DYLD_INSERT_LIBRARIES`) to apply a live-tunable FPS cap.
 
 This is intended for fanless Apple Silicon laptops, where rendering frames beyond the display's refresh rate (or what the game needs) wastes battery and generates heat.
 
 ## How it works
 
-The limiter hooks `-[CAMetalLayer nextDrawable]` (the core call games use to request framebuffers) and inserts a calculated delay using `mach_wait_until` to pace the render loop.
+The Metal backend hooks `-[CAMetalLayer nextDrawable]`. The OpenGL backend hooks `CGLFlushDrawable` and `-[NSOpenGLContext flushBuffer]` for double-buffered contexts. Both use `mach_wait_until` to pace the primary rendering layer or context.
 
 Unlike simple display presentation delays, delaying `nextDrawable` creates back-pressure in the render pipeline. This causes the game engine to stall naturally, lowering GPU utilization and saving power.
 
 - **Zero busy-waiting**: It sleeps rather than spins to conserve energy.
-- **Adaptive VSync**: If the target frame rate is set above the display refresh rate, the library turns off the layer's VSync (`displaySyncEnabled`) to minimize input latency (at the cost of screen tearing). At or below the refresh rate, the game's original VSync setting is respected.
+- **Adaptive VSync.** If the target frame rate is set above the display refresh rate, the library turns off VSync using the Metal layer's `displaySyncEnabled` or the OpenGL context's swap interval. This can cause tearing. At or below refresh, auto mode respects the game's original VSync setting.
 
 When the game is moved to another Space or alt-tabbed, the limiter drops to `FRAME_LIMIT_BG_FPS` (default 10) and stops suppressing App Nap, then restores the foreground cap when you switch back.
 
@@ -31,7 +31,7 @@ Or open it, then click **Open Anyway** in System Settings → Privacy & Security
 
 ## Building
 
-To build the library:
+One build packages both backends in the menu-bar app.
 
 ```bash
 make build
@@ -39,7 +39,9 @@ make build
 
 This compiles:
 - `build/frame_limiter.dylib` (universal `arm64` + `x86_64`, ad-hoc signed)
-- `build/fl_wrapper` (universal game launcher wrapper, see below)
+- `build/frame_limiter_opengl.dylib` (universal `arm64` + `x86_64`, ad-hoc signed)
+- `build/fl_wrapper` (universal Metal game launcher wrapper)
+- `build/fl_wrapper_opengl` (universal OpenGL game launcher wrapper)
 - `build/minimal_metal_app` (a test harness)
 - `build/FrameLimiter.app` (menu-bar agent)
 
@@ -57,6 +59,7 @@ make install-app        # build/FrameLimiter.app -> /Applications, registered wi
 Open FrameLimiter from the menu bar (or Spotlight). Use the **Games** menu to install/uninstall the limiter on a game — Steam games are auto-detected, or **Add game…** for anything else. Then launch the game from Steam: the app opens on its own, shows the live fps, lets you change the cap / background cap / Metal HUD, and quits when the game exits.
 
 - HUD and background-cap changes apply on the next launch.
+- Use the CLI to select OpenGL for a game. The menu-bar app can then control its cap and show live FPS.
 - Re-run install after a game update. It's safe to re-run — it never touches the real game binary, and a failed install rolls back to a launchable state.
 
 ### CLI install (alternative)
@@ -64,14 +67,27 @@ Open FrameLimiter from the menu bar (or Spotlight). Use the **Games** menu to in
 `install-lsenv.sh` does the same install the Games menu does:
 
 ```bash
-./scripts/install-lsenv.sh install "/path/to/Game.app" 80   # install (default 80 fps)
+./scripts/install-lsenv.sh install "/path/to/Game.app" 80   # default backend is Metal
 ./scripts/install-lsenv.sh uninstall "/path/to/Game.app"    # revert to original
 ./scripts/install-lsenv.sh status "/path/to/Game.app"       # show state
 ./scripts/install-lsenv.sh cli                              # symlink flctl into ~/.local/bin
-./scripts/install-lsenv.sh clean                            # remove the dylib + control files
+./scripts/install-lsenv.sh clean                            # remove both dylibs and control files
 ```
 
-It swaps the game's executable for a small prebuilt C wrapper (thinned to the game's CPU slices with `lipo`) that sets the env vars and execs the real binary (renamed `Executable.real`), copying the game's entitlements so Game Mode and the fullscreen path keep working. The dylib lives at `~/.framelimiter/frame_limiter.dylib` and the wrapper finds it there at launch, so moving or rebuilding the repo won't break installed games. `uninstall` reverts one bundle; `clean` removes the shared dylib and control files.
+It swaps the game's executable for a small prebuilt C wrapper (thinned to the game's CPU slices with `lipo`) that sets the env vars and execs the real binary (renamed `Executable.real`), copying the game's entitlements so Game Mode and the fullscreen path keep working. The wrapper loads its backend's dylib from `~/.framelimiter`, so moving or rebuilding the repo won't break installed games. `uninstall` reverts one bundle. `clean` removes both shared dylibs and control files.
+
+### OpenGL games
+
+To cap a game that supports OpenGL, install the OpenGL backend for its app bundle and set the live cap.
+
+```bash
+./scripts/install-lsenv.sh install "/path/to/Game.app" 80 --backend opengl
+./scripts/flctl 80
+```
+
+If the game offers multiple renderers, select OpenGL in its graphics settings or use its documented launch option. If you refresh an existing wrapper, the installer keeps its backend unless you pass `--backend`. If a game update replaces the wrapper, pass `--backend opengl` again.
+
+The FPS control file is shared across games. The install command seeds it only when it doesn't exist. Use the menu bar or `flctl` to change an existing cap. An above-refresh cap still depends on the game's engine, driver, and any remaining frame-rate constraints.
 
 ### Standalone (no Steam)
 
@@ -81,6 +97,8 @@ FRAME_LIMIT_FILE=$HOME/.framelimiter.fps \
 FRAME_LIMIT_FPS=80 \
 "/path/to/Game.app/Contents/MacOS/Game"
 ```
+
+For OpenGL, inject `build/frame_limiter_opengl.dylib` and select OpenGL using the game's usual launch option.
 
 ### Standalone (Steam)
 
@@ -245,7 +263,7 @@ cat ~/.framelimiter.log      # "[framelimiter] loaded target=…" is written on 
 - **Launcher bundles**: Install into the app that renders, not a switcher/launcher that starts another bundle (e.g. StarCraft II — see above).
 - **Anti-Cheat**: Do not use on games with active anti-cheat (Easy Anti-Cheat, BattlEye, VAC). Dylib injection and re-signing will trigger bans.
 - **Translation Layers**: Does not support games running via Wine, CrossOver, Whisky, or GPTK. Those render from translation-layer processes inside the runner's own signed bundle, not from the game's `.app`, so there is nothing here to wrap.
-- **Metal Only**: Requires the game to render via `CAMetalLayer`. OpenGL games are not supported.
+- **Graphics APIs.** Metal games presenting through `CAMetalLayer` and native OpenGL games swapping double-buffered CGL or AppKit contexts are supported.
 
 ## Testing
 
@@ -260,6 +278,10 @@ make run-minimal FPS=30
 
 # Windowed test capped at 80 fps with logging
 WINDOWED=1 FRAME_LIMIT_LOG=1 ./scripts/run-minimal.sh 80
+
+# OpenGL CGL and AppKit swap tests, including live cap and VSync changes
+make test-opengl
+OPENGL_TEST_ARCH=x86_64 make test-opengl   # run through Rosetta on Apple Silicon
 ```
 
 Keep the test window active for accurate timing; macOS throttles background processes.

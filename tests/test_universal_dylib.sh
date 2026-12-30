@@ -5,14 +5,13 @@ cd "$(dirname "$0")/.."
 
 ./scripts/build.sh >/dev/null
 
-archs="$(lipo -archs build/frame_limiter.dylib)"
-case " $archs " in
-  *" arm64 "*) ;;
-  *) echo "missing arm64 slice: $archs" >&2; exit 1 ;;
-esac
-case " $archs " in
-  *" x86_64 "*) ;;
-  *) echo "missing x86_64 slice: $archs" >&2; exit 1 ;;
-esac
+for dylib in frame_limiter.dylib frame_limiter_opengl.dylib; do
+  lipo "build/$dylib" -verify_arch arm64 x86_64
+  codesign --verify --all-architectures "build/FrameLimiter.app/Contents/Resources/$dylib"
+  echo "ok: $dylib ships arm64 and x86_64"
+done
 
-echo "ok: frame_limiter.dylib supports arm64 and x86_64"
+if otool -L build/frame_limiter.dylib | grep 'OpenGL.framework' >/dev/null; then
+  echo "the Metal dylib unexpectedly links OpenGL" >&2
+  exit 1
+fi

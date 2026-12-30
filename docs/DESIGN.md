@@ -2,7 +2,7 @@
 
 ## Goal
 
-Cap a native Metal game's frame rate on a fanless Apple Silicon laptop to cut GPU
+Cap a native Metal or OpenGL game's frame rate on a fanless Apple Silicon laptop to cut GPU
 power/heat while keeping input latency low, independent of the game's VSync setting.
 The cap must be configurable and tunable at runtime.
 
@@ -10,7 +10,7 @@ A frame limiter can only add waits — it caps downward and cannot raise a game 
 rate it already produces. An above-refresh target (e.g. 80 on a 60 Hz panel) therefore
 only does anything when the game genuinely free-runs above refresh with VSync off.
 
-## Hook point
+## Metal hook
 
 The chosen interception point is **`-[CAMetalLayer nextDrawable]`**:
 
@@ -58,6 +58,21 @@ The change is applied inside a disabled-action `CATransaction`, only when it nee
 If a game presents more than one `CAMetalLayer` per frame (e.g. a UI overlay), pacing each
 independently would over-throttle. The layer with the highest `nextDrawable` call count is treated as the
 "primary" and is the only one paced; others pass through untouched.
+
+## OpenGL hooks
+
+The OpenGL dylib interposes `CGLFlushDrawable` at launch and swizzles
+`-[NSOpenGLContext flushBuffer]`. A thread-local guard counts and paces a nested
+CGL swap once. The census picks the double-buffered context with the most swaps
+in the last sample interval. Only that context gets pacing and VSync overrides.
+
+OpenGL uses the shared pacer, watcher, occlusion handling, and heartbeat. Its
+VSync override uses `kCGLCPSwapInterval`, preserving the original integer even
+when it is greater than one. The former primary restores its interval when it
+next swaps. The default Metal dylib continues to link its original frameworks.
+
+The installer chooses a wrapper tied to one dylib. Both wrappers and dylibs ship
+in the same app, with universal `arm64` and `x86_64` slices.
 
 ## Recon (the reason most Steam games need no re-signing)
 

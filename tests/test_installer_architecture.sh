@@ -21,6 +21,29 @@ printf 'int main(void) { return 0; }\n' |
 codesign --force --sign - "$test_app" >/dev/null
 
 ./scripts/build.sh >/dev/null
+wrapper="$test_app/Contents/MacOS/IntelGame"
+before="$(shasum "$wrapper")"
+expect_usage_error() {
+    local rc=0
+    HOME="$test_home" ./scripts/install-lsenv.sh install "$test_app" "$@" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 2 ]; then
+        echo "expected usage error for $*, got exit $rc" >&2
+        exit 1
+    fi
+}
+expect_usage_error --backend
+expect_usage_error --backend=
+expect_usage_error --backend=unknown
+expect_usage_error --unknown
+expect_usage_error 80fps --backend opengl
+expect_usage_error -1
+expect_usage_error 80 --backend metal extra
+[ "$(shasum "$wrapper")" = "$before" ]
+[ ! -e "$wrapper.real" ]
+[ ! -e "$test_home/.framelimiter.fps" ]
+[ ! -e "$test_home/.framelimiter" ]
+echo "ok: invalid arguments rejected before installation"
+
 if ! install_output="$(HOME="$test_home" ./scripts/install-lsenv.sh install "$test_app" 30 2>&1)"; then
     echo "$install_output" >&2
     exit 1
@@ -33,3 +56,28 @@ case " $archs " in
 esac
 
 echo "ok: installer preserves Intel launch compatibility"
+
+bundled_installer="$PWD/build/FrameLimiter.app/Contents/Resources/install-lsenv.sh"
+original="$(shasum "$wrapper.real")"
+HOME="$test_home" "$bundled_installer" install "$test_app" --backend=opengl >/dev/null
+[ "$(lipo -archs "$wrapper")" = x86_64 ]
+grep -aFq 'frame_limiter_opengl.dylib' "$wrapper"
+test -f "$test_home/.framelimiter/frame_limiter.dylib"
+test -f "$test_home/.framelimiter/frame_limiter_opengl.dylib"
+[ "$(cat "$test_home/.framelimiter.fps")" = 30 ]
+if arch -x86_64 /usr/bin/true 2>/dev/null; then
+    HOME="$test_home" "$wrapper"
+    grep -q 'OpenGL backend enabled' "$test_home/.framelimiter.log"
+fi
+
+HOME="$test_home" "$bundled_installer" install "$test_app" >/dev/null
+grep -aFq 'frame_limiter_opengl.dylib' "$wrapper"
+HOME="$test_home" "$bundled_installer" status "$test_app" | grep -F 'backend: opengl' >/dev/null
+
+HOME="$test_home" "$bundled_installer" install "$test_app" 80 --backend metal >/dev/null
+if grep -aFq 'frame_limiter_opengl.dylib' "$wrapper"; then
+    echo "the Metal wrapper still selects OpenGL" >&2
+    exit 1
+fi
+[ "$(shasum "$wrapper.real")" = "$original" ]
+echo "ok: packaged installer selects and preserves an OpenGL backend for Intel games"
